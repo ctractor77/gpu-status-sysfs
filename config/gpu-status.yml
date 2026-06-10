@@ -1,0 +1,7 @@
+# Thresholds and sampling for bin/gpu-status.
+memory_warn_percent: 80
+memory_crit_percent: 92
+temp_warn_c: 75
+temp_crit_c: 88
+poll_interval_seconds: 5
+format: table
