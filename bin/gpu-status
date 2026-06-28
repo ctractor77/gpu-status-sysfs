@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -o errexit
+set -o nounset
+set -o pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/gpu_status.sh
+source "$SCRIPT_DIR/../lib/gpu_status.sh"
+
+usage() {
+  cat <<'USAGE'
+Usage: gpu-status [options]
+
+Read GPU memory and temperature from Linux sysfs.
+
+Options:
+  --config PATH       YAML thresholds file
+  --sysfs-root PATH   DRM class directory (default: /sys/class/drm)
+  --format FORMAT     table or json
+  --once              print one sample and exit
+  -h, --help          show this help
+USAGE
+}
+
+print_table_header() {
+  printf '%-8s %10s %10s %7s %8s %s\n' CARD USED_MIB TOTAL_MIB MEM% TEMP_C STATE
+}
+
+sample_once() {
+  local found=0
+  local card card_name device_dir used_file total_file
+  local used total percent temp_path temp_milli temp_c
+  local memory_state temp_state overall temp_json display_temp
+
+  for card in "$SYSFS_ROOT"/card[0-9]*; do
+    [ -d "$card" ] || continue
+    device_dir="$card/device"
+    used_file="$device_dir/mem_info_vram_used"
+    total_file="$device_dir/mem_info_vram_total"
+    if ! used="$(read_uint_file "$used_file")"; then
+      continue
+    fi
+    if ! total="$(read_uint_file "$total_file")"; then
+      continue
+    fi
+    [ "$total" -gt 0 ] || continue
+
+    percent=$(( used * 100 / total ))
+    memory_state="$(memory_status "$percent")"
+    temp_c=""
+    temp_state="unknown"
+    if temp_path="$(first_temp_input "$device_dir")"; then
+      if temp_milli="$(read_uint_file "$temp_path")"; then
+        temp_c=$(( temp_milli / 1000 ))
+        temp_state="$(temperature_status "$temp_c")"
+      fi
+    fi
+    if [ "$temp_state" = unknown ]; then
+      overall="$memory_state"
+    else
+      overall="$(combine_status "$memory_state" "$temp_state")"
+    fi
+    card_name="${card##*/}"
+
+    if [ "$FORMAT" = json ]; then
+      if [ -n "$temp_c" ]; then temp_json="$temp_c"; else temp_json=null; fi
+      printf '{"card":"%s","memory_used_bytes":%s,"memory_total_bytes":%s,"memory_percent":%s,"temperature_c":%s,"state":"%s"}\n' \
+        "$card_name" "$used" "$total" "$percent" "$temp_json" "$overall"
+    else
+      if [ -n "$temp_c" ]; then display_temp="$temp_c"; else display_temp=-; fi
+      printf '%-8s %10s %10s %7s %8s %s\n' \
+        "$card_name" "$((used / 1048576))" "$((total / 1048576))" "$percent" "$display_temp" "$overall"
+    fi
+    found=$((found + 1))
+  done
+
+  if [ "$found" -eq 0 ]; then
+    if [ "$FORMAT" = json ]; then
+      printf '{"error":"no gpu devices found"}\n'
+    else
+      printf 'no GPU devices found under %s\n' "$SYSFS_ROOT"
+    fi
+    return 1
+  fi
+}
+
+CONFIG_PATH="$SCRIPT_DIR/../config/gpu-status.yml"
+SYSFS_ROOT="/sys/class/drm"
+FORMAT_OVERRIDE=""
+ONCE=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --config)
+      [ "$#" -ge 2 ] || die "missing value for --config"
+      CONFIG_PATH="$2"
+      shift 2
+      ;;
+    --sysfs-root)
+      [ "$#" -ge 2 ] || die "missing value for --sysfs-root"
+      SYSFS_ROOT="$2"
+      shift 2
+      ;;
+    --format)
+      [ "$#" -ge 2 ] || die "missing value for --format"
+      FORMAT_OVERRIDE="$2"
+      shift 2
+      ;;
+    --once)
+      ONCE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+load_config "$CONFIG_PATH"
+if [ -n "$FORMAT_OVERRIDE" ]; then
+  case "$FORMAT_OVERRIDE" in
+    table|json) FORMAT="$FORMAT_OVERRIDE" ;;
+    *) die "format must be table or json" ;;
+  esac
+fi
+[ -d "$SYSFS_ROOT" ] || die "sysfs root not found: $SYSFS_ROOT"
+
+if [ "$FORMAT" = table ]; then
+  print_table_header
+fi
+
+if [ "$ONCE" -eq 1 ]; then
+  sample_once
+else
+  while :; do
+    sample_once || true
+    sleep "$POLL_INTERVAL_SECONDS"
+  done
+fi
